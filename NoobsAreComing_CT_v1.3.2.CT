@@ -113,6 +113,43 @@ local function tag_addr(base, tag)
     return base + (tag &amp; 0xFFFFFFFE)
 end
 
+-- V8 stores a numeric JS property either as a Smi (raw value is even) or, after
+-- the field's representation has been generalized, as a tagged pointer to a
+-- HeapNumber box (raw value is odd, double payload at box+4). Both are the same
+-- JS number; e.g. Stat.Multiplier may be Smi 1 early in a run and boxed 1.0
+-- after an upgrade. Accept both representations.
+local function smi_value(raw)
+    local signed = raw
+    if signed &gt;= 0x80000000 then signed = signed - 0x100000000 end
+    return signed // 2
+end
+
+local function number_from_field(base, raw, heap_number_map)
+    if raw == nil then return nil end
+    if (raw &amp; 1) == 0 then return smi_value(raw) end
+    local box = tag_addr(base, raw)
+    if low32(box) ~= base then return nil end
+    local map = u32(box)
+    if not map or map ~= heap_number_map then return nil end
+    local ok, value = pcall(readDouble, box + 4)
+    if not ok or type(value) ~= "number" or value ~= value then return nil end
+    return value
+end
+
+-- Write a number while preserving the field's current V8 representation.
+-- Our two targets (0 and 999,999,999) both fit in a Smi.
+local function write_number_field(base, field_addr, value, heap_number_map)
+    local raw = u32(field_addr)
+    if raw == nil then return false end
+    if (raw &amp; 1) == 0 then
+        if value ~= math.floor(value) or value &lt; -1073741824 or value &gt; 1073741823 then return false end
+        return writeInteger(field_addr, (value * 2) &amp; 0xFFFFFFFF) == true
+    end
+    local box = tag_addr(base, raw)
+    if u32(box) ~= heap_number_map then return false end
+    return writeDouble(box + 4, value) == true
+end
+
 local function little_endian_pattern(tag)
     return string.format("%02X %02X %02X %02X", tag &amp; 0xFF, (tag &gt;&gt; 8) &amp; 0xFF, (tag &gt;&gt; 16) &amp; 0xFF, (tag &gt;&gt; 24) &amp; 0xFF)
 end
@@ -180,13 +217,26 @@ local function validate_stat(st, base, expected_name_tag)
     if (stats_tag &amp; 1) == 0 or (runtime_tag &amp; 1) == 0 or (name_tag &amp; 1) == 0 then return nil end
     if expected_name_tag and name_tag ~= expected_name_tag then return nil end
     if (value_tag &amp; 1) == 0 or (previous_tag &amp; 1) == 0 or (actual_tag &amp; 1) == 0 then return nil end
-    if override_raw ~= 0 or (start_raw &amp; 1) ~= 0 then return nil end
     if (is_percent &amp; 1) == 0 or (is_malus &amp; 1) == 0 or (display_actual &amp; 1) == 0 or (reset_wave &amp; 1) == 0 then return nil end
-    if (mods_tag &amp; 1) == 0 or (mods_temp_raw &amp; 1) ~= 0 or (mods_gained_raw &amp; 1) ~= 0 or multiplier_raw ~= 2 then return nil end
+    -- Value is a HeapNumber box, so its map is a reliable reference for
+    -- recognizing the other boxed numeric fields in this isolate.
+    local heap_number_map = u32(tag_addr(base, value_tag))
+    if not heap_number_map or (heap_number_map &amp; 1) == 0 then return nil end
+    local override_value = number_from_field(base, override_raw, heap_number_map)
+    local start_value = number_from_field(base, start_raw, heap_number_map)
+    local mods_perma_value = number_from_field(base, mods_tag, heap_number_map)
+    local mods_temp_value = number_from_field(base, mods_temp_raw, heap_number_map)
+    local mods_gained_value = number_from_field(base, mods_gained_raw, heap_number_map)
+    local multiplier_value = number_from_field(base, multiplier_raw, heap_number_map)
+    if override_value == nil or override_value ~= 0 then return nil end
+    if start_value == nil or mods_perma_value == nil or mods_temp_value == nil or
+        mods_gained_value == nil or multiplier_value == nil then return nil end
+    if multiplier_value ~= 1 then return nil end
     return {
         map = map, stats_tag = stats_tag, runtime_tag = runtime_tag, name_tag = name_tag,
         value_tag = value_tag, previous_tag = previous_tag, actual_tag = actual_tag,
         start_raw = start_raw, mods_tag = mods_tag,
+        start_value = start_value, heap_number_map = heap_number_map,
     }
 end
 
@@ -255,6 +305,7 @@ local function discover_session()
                                         player = player_addr,
                                         player_tag = player_tag,
                                         stat_tag = st - base + 1,
+                                        heap_number_map = stat.heap_number_map,
                                         health = nil,
                                     }
                                     log(string.format("found player0 Soul Stat=%X Stats=%X Player=%X", st, stats_addr, player_addr))
@@ -274,6 +325,7 @@ local function validate_session(session)
     if not session or getOpenedProcessID() ~= session.pid then return false end
     local stat = validate_stat(session.stat, session.base, session.name_tag)
     if not stat or stat.stats_tag ~= session.stats_tag or stat.runtime_tag ~= session.runtime_tag then return false end
+    session.heap_number_map = stat.heap_number_map
     local stats = session.stats
     if u32(stats + 20) ~= session.player_tag or u32(stats + 24) ~= session.player_tag then return false end
     if u32(stats + 44) ~= session.container_tag then return false end
@@ -281,7 +333,7 @@ local function validate_session(session)
     return true
 end
 
-local function validate_health(h, base, runtime_tag)
+local function validate_health(h, base, runtime_tag, heap_number_map)
     if not h or h % 4 ~= 0 or low32(h) ~= base then return nil end
     local raw = rb(h, 0x64)
     if not raw then return nil end
@@ -302,15 +354,17 @@ local function validate_health(h, base, runtime_tag)
     if u32(name_obj + 8) ~= 6 then return nil end
     local name = rb(name_obj + 12, 6)
     if not name or name[1] ~= 0x48 or name[2] ~= 0x65 or name[3] ~= 0x61 or name[4] ~= 0x6C or name[5] ~= 0x74 or name[6] ~= 0x68 then return nil end
-    if (max_raw &amp; 1) ~= 0 or max_raw == 0 or (current_raw &amp; 1) ~= 0 or current_raw &gt; max_raw then return nil end
+    local max_value = number_from_field(base, max_raw, heap_number_map)
+    local current_value = number_from_field(base, current_raw, heap_number_map)
+    if max_value == nil or current_value == nil or max_value &lt;= 0 or current_value &gt; max_value then return nil end
     if displayed_raw ~= 200 then return nil end
     if (ticks_tag &amp; 1) == 0 then return nil end
     local function is_bool_root(v) return v == TRUE_TAG or v == FALSE_TAG end
     if not is_bool_root(locked) or not is_bool_root(locked_increase) or
         not is_bool_root(locked_decrease) or not is_bool_root(allowed_negative) then return nil end
     return {
-        max = max_raw &gt;&gt; 1,
-        current = current_raw &gt;&gt; 1,
+        max = max_value,
+        current = current_value,
         locked_decrease = locked_decrease,
     }
 end
@@ -354,9 +408,9 @@ local function resolve_health(session)
         local tag = dword(unit_raw, i * 4)
         if (tag &amp; 1) == 1 then
             local h = tag_addr(base, tag)
-            local fields = validate_health(h, base, session.runtime_tag)
+            local fields = validate_health(h, base, session.runtime_tag, session.heap_number_map)
             if fields then
-                log(string.format("found player Unit=%X HealthComp=%X HP=%d/%d", unit_addr, h, fields.current, fields.max))
+                log(string.format("found player Unit=%X HealthComp=%X HP=%s/%s", unit_addr, h, tostring(fields.current), tostring(fields.max)))
                 return {
                     addr = h,
                     unit = unit_addr,
@@ -460,21 +514,20 @@ local function apply_health(session)
 end
 
 local function set_money_mods_zero(session, stat)
-    local mods_tag = u32(session.stat + 0x3C)
-    if not mods_tag then return end
-    if (mods_tag &amp; 1) == 1 then
-        local box = tag_addr(session.base, mods_tag)
-        writeDouble(box + 4, 0.0)
-    elseif mods_tag ~= 0 then
-        writeInteger(session.stat + 0x3C, 0)
-    end
+    local map = session.heap_number_map
+    -- Modifs_Perma, Modifs_Temp, Modifs_Perma_Gained. Any of them may have
+    -- been generalized from Smi to a HeapNumber box by V8.
+    write_number_field(session.base, stat + 0x3C, 0, map)
+    write_number_field(session.base, stat + 0x40, 0, map)
+    write_number_field(session.base, stat + 0x44, 0, map)
 end
 
 local function apply_money(session)
-    local target_raw = (MONEY_TARGET * 2) &amp; 0xFFFFFFFF
-    if u32(session.stat + 0x28) ~= target_raw then
-        writeInteger(session.stat + 0x28, target_raw)
-        log(string.format("currency Start set at %X", session.stat))
+    local start_value = number_from_field(session.base, u32(session.stat + 0x28), session.heap_number_map)
+    if start_value ~= MONEY_TARGET then
+        if write_number_field(session.base, session.stat + 0x28, MONEY_TARGET, session.heap_number_map) then
+            log(string.format("currency Start set at %X", session.stat))
+        end
     end
     local value_tag = u32(session.stat + 0x18)
     if not value_tag or (value_tag &amp; 1) == 0 then return end
@@ -490,8 +543,6 @@ local function apply_money(session)
         if actual_tag and (actual_tag &amp; 1) == 1 then
             writeDouble(tag_addr(session.base, actual_tag) + 4, MONEY_TARGET)
         end
-        writeInteger(session.stat + 0x40, 0)
-        writeInteger(session.stat + 0x44, 0)
         log(string.format("currency filled to %d at %X", MONEY_TARGET, session.stat))
     end
 end
@@ -508,7 +559,7 @@ local function tick()
         if not session then return end
     end
     if S.healthEnabled then
-        if session.health and not validate_health(session.health.addr, session.base, session.runtime_tag) then
+        if session.health and not validate_health(session.health.addr, session.base, session.runtime_tag, session.heap_number_map) then
             session.health = nil
         end
         if not session.health then session.health = resolve_health(session) end
@@ -539,7 +590,7 @@ function S.DisableHealth()
     local session = S.session
     if not session or not validate_session(session) then session = ensure_session() end
     if session then
-        if not session.health or not validate_health(session.health.addr, session.base, session.runtime_tag) then
+        if not session.health or not validate_health(session.health.addr, session.base, session.runtime_tag, session.heap_number_map) then
             session.health = resolve_health(session)
         end
         if session.health then
