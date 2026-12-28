@@ -4,15 +4,18 @@
 
 > 本项目由 DeepSeek 协助编写。仅适配 v1.3.2，后续不再维护；游戏更新后如失效，请自行适配。
 
+> **2026-12-28 修订版 1**：修复游戏进行到中后期（获得部分强化、进入商店阶段）后，V8 将数值字段从 Smi 泛化为 HeapNumber，导致玩家 0 对象被误判无效、两项功能整体失效的问题。详见 [更新日志](./CHANGELOG.md)。
+
 ## 下载
 
 - **[下载 CT 表](https://github.com/AntAlli0721/Noobs-are-coming-CT/releases/download/v1.3.2/NoobsAreComing_CT_v1.3.2.CT)**
 - [查看详细使用说明](./NoobsAreComing_CT_使用说明.md)
+- [查看更新日志](./CHANGELOG.md)
 
 `NoobsAreComing_CT_v1.3.2.CT` 的 SHA-256：
 
 ```text
-ce9822a44ab793d656396dc767d4b623218bc700be483495c6d35872668a4f70
+be35330abd1099c2a9329dcf297d032aae2fc5a3babe824291266e9138e3da20
 ```
 
 ## 功能
@@ -49,3 +52,5 @@ ce9822a44ab793d656396dc767d4b623218bc700be483495c6d35872668a4f70
 - 全新一局中，角色 10/10 生命在整波战斗中保持不变；拾取灵魂后 HUD 显示 `1000000014`。
 - 取消两项功能后，生命减血锁恢复关闭，货币余额保留。
 - V8 运行时内存回收（GC）导致对象移动后，重新启用仍能正确定位当前局的货币与生命对象。
+- 2026-12-28 修订版 1 在游戏第 3 波商店阶段复测：此时玩家 0 的 `Stat.Multiplier` 已被 V8 泛化为 `HeapNumber`（值仍为 `1.0`），修复后的表仍能正确定位，货币的 `Start`、`Value`、`Value_actual` 均达到 `999999999`，生命组件锁定成功且当前生命保持 `10/12`。
+- 通过 Cheat Engine `AddressList` 实际启用两个条目（执行 Auto Assembler 的 `[ENABLE]` 块）验证，两个功能均成功进入启用状态；修复后不再因数值字段存储形式变化而反复失效。
