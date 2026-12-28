@@ -1,0 +1,596 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="47">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>0</ID>
+      <Description>"无限生命（玩家不掉血）"</Description>
+      <LastState/>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript>[ENABLE]
+{$lua}
+if syntaxcheck then return end
+if NOOBS_EnableHealth then NOOBS_EnableHealth() end
+{$asm}
+[DISABLE]
+{$lua}
+if syntaxcheck then return end
+if NOOBS_DisableHealth then NOOBS_DisableHealth() end
+{$asm}
+</AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"无限货币（余额 999,999,999）"</Description>
+      <LastState/>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript>[ENABLE]
+{$lua}
+if syntaxcheck then return end
+if NOOBS_EnableMoney then NOOBS_EnableMoney() end
+{$asm}
+[DISABLE]
+{$lua}
+if syntaxcheck then return end
+if NOOBS_DisableMoney then NOOBS_DisableMoney() end
+{$asm}
+</AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+  <LuaScript>-- Noobs Are Coming v1.3.2 - dynamic runtime memory cheats for Cheat Engine 7.7 (x64).
+-- The game stores the single-player values in V8 heap objects, so addresses are
+-- discovered from the live process and refreshed when a new run or GC moves them.
+
+if type(NOOBS) == "table" and NOOBS.timer then
+    pcall(function()
+        NOOBS.timer.Enabled = false
+        NOOBS.timer:destroy()
+    end)
+end
+
+NOOBS = {}
+local S = NOOBS
+
+S.VERSION = "1.0.0"
+S.DEBUG = false
+S.LOG_PATH = ""
+
+local SOULS_PATTERN = "05 00 00 00 53 6F 75 6C 73 00 00 00"
+local RENDERER_MARKER_PATTERN = "69 6E 76 69 6E 63 69 62 6C 65 43 68 65 61 74" -- "invincibleCheat"
+local TRUE_TAG = 0x00000DB9
+local FALSE_TAG = 0x00000DD5
+local MONEY_TARGET = 999999999
+local MONEY_REFILL_BELOW = 500000000
+local HEALTH_LOCK_DECREASE_OFFSET = 0x5C
+local TICK_MS = 250
+local RETRY_MS = 1000
+
+S.healthEnabled = false
+S.moneyEnabled = false
+S.healthNaturalLock = FALSE_TAG
+S.lastDiscoverTry = 0
+S.session = nil
+S.pid = nil
+
+local function log(msg)
+    if not S.DEBUG then return end
+    local f = io.open(S.LOG_PATH, "a")
+    if f then
+        f:write(os.date("%H:%M:%S ") .. tostring(msg) .. "\n")
+        f:close()
+    end
+    print("[Noobs] " .. tostring(msg))
+end
+S.Log = log
+
+local function now_ms()
+    if getTickCount then return getTickCount() end
+    return os.time() * 1000
+end
+
+local function u32(addr)
+    if not addr then return nil end
+    local ok, value = pcall(readInteger, addr)
+    if not ok or value == nil then return nil end
+    return value &amp; 0xFFFFFFFF
+end
+
+local function rb(addr, count)
+    local ok, value = pcall(readBytes, addr, count, true)
+    if ok and type(value) == "table" and #value &gt;= count then return value end
+    return nil
+end
+
+local function dword(raw, offset)
+    local i = offset + 1
+    return raw[i] + raw[i + 1] * 256 + raw[i + 2] * 65536 + raw[i + 3] * 16777216
+end
+
+local function low32(addr)
+    return addr - (addr &amp; 0xFFFFFFFF)
+end
+
+local function tag_addr(base, tag)
+    return base + (tag &amp; 0xFFFFFFFE)
+end
+
+local function little_endian_pattern(tag)
+    return string.format("%02X %02X %02X %02X", tag &amp; 0xFF, (tag &gt;&gt; 8) &amp; 0xFF, (tag &gt;&gt; 16) &amp; 0xFF, (tag &gt;&gt; 24) &amp; 0xFF)
+end
+
+local function aob_list(pattern)
+    local ok, list = pcall(AOBScan, pattern, "+W")
+    local result = {}
+    if not ok or list == nil then return result end
+    local count = list.Count or 0
+    for i = 0, count - 1 do
+        local a = tonumber(list[i], 16)
+        if a then result[#result + 1] = a end
+    end
+    pcall(function() list:destroy() end)
+    return result
+end
+
+-- Return the internalized V8 one-byte strings whose contents are exactly "Souls".
+local function find_souls_strings()
+    local out = {}
+    for _, match_addr in ipairs(aob_list(SOULS_PATTERN)) do
+        local obj = match_addr - 8
+        local map = u32(obj)
+        local length = u32(obj + 8)
+        local raw = rb(obj + 12, 5)
+        if map and (map &amp; 1) == 1 and length == 5 and raw and
+            raw[1] == 0x53 and raw[2] == 0x6F and raw[3] == 0x75 and raw[4] == 0x6C and raw[5] == 0x73 then
+            local base = low32(obj)
+            local tag = obj - base + 1
+            out[#out + 1] = {
+                obj = obj,
+                base = base,
+                tag = tag,
+                pattern = little_endian_pattern(tag),
+            }
+        end
+    end
+    return out
+end
+
+local function validate_stat(st, base, expected_name_tag)
+    if st % 4 ~= 0 or low32(st) ~= base then return nil end
+    local raw = rb(st, 0x4C)
+    if not raw then return nil end
+    local map = dword(raw, 0x00)
+    local props = dword(raw, 0x04)
+    local elements = dword(raw, 0x08)
+    local stats_tag = dword(raw, 0x0C)
+    local runtime_tag = dword(raw, 0x10)
+    local name_tag = dword(raw, 0x14)
+    local value_tag = dword(raw, 0x18)
+    local previous_tag = dword(raw, 0x1C)
+    local actual_tag = dword(raw, 0x20)
+    local override_raw = dword(raw, 0x24)
+    local start_raw = dword(raw, 0x28)
+    local is_percent = dword(raw, 0x2C)
+    local is_malus = dword(raw, 0x30)
+    local display_actual = dword(raw, 0x34)
+    local reset_wave = dword(raw, 0x38)
+    local mods_tag = dword(raw, 0x3C)
+    local mods_temp_raw = dword(raw, 0x40)
+    local mods_gained_raw = dword(raw, 0x44)
+    local multiplier_raw = dword(raw, 0x48)
+    if (map &amp; 1) == 0 or (props &amp; 1) == 0 or (elements &amp; 1) == 0 then return nil end
+    if (stats_tag &amp; 1) == 0 or (runtime_tag &amp; 1) == 0 or (name_tag &amp; 1) == 0 then return nil end
+    if expected_name_tag and name_tag ~= expected_name_tag then return nil end
+    if (value_tag &amp; 1) == 0 or (previous_tag &amp; 1) == 0 or (actual_tag &amp; 1) == 0 then return nil end
+    if override_raw ~= 0 or (start_raw &amp; 1) ~= 0 then return nil end
+    if (is_percent &amp; 1) == 0 or (is_malus &amp; 1) == 0 or (display_actual &amp; 1) == 0 or (reset_wave &amp; 1) == 0 then return nil end
+    if (mods_tag &amp; 1) == 0 or (mods_temp_raw &amp; 1) ~= 0 or (mods_gained_raw &amp; 1) ~= 0 or multiplier_raw ~= 2 then return nil end
+    return {
+        map = map, stats_tag = stats_tag, runtime_tag = runtime_tag, name_tag = name_tag,
+        value_tag = value_tag, previous_tag = previous_tag, actual_tag = actual_tag,
+        start_raw = start_raw, mods_tag = mods_tag,
+    }
+end
+
+-- The current Stats.stats dictionary contains the live Stat pointer next to its key.
+-- Dead Stat objects left behind by earlier runs fail this check.
+local function is_live_in_stats_dictionary(st, stats_addr, container_tag, base, name_tag)
+    local container = tag_addr(base, container_tag)
+    local dict_tag = u32(container + 4)
+    if not dict_tag or (dict_tag &amp; 1) == 0 then return false end
+    local dict = tag_addr(base, dict_tag)
+    if low32(dict) ~= base then return false end
+    local read_len = 0x4000
+    local ok, info = pcall(getMemoryRegionInfo, dict)
+    if ok and type(info) == "table" and info.RegionSize then
+        local region_end = (info.BaseAddress or dict) + info.RegionSize
+        local remaining = region_end - dict
+        if remaining &gt; 0 and remaining &lt; read_len then read_len = remaining end
+    end
+    if read_len &lt; 8 then return false end
+    local raw = rb(dict, read_len)
+    if not raw then return false end
+    local stat_tag = st - base + 1
+    local p = {
+        name_tag &amp; 0xFF, (name_tag &gt;&gt; 8) &amp; 0xFF, (name_tag &gt;&gt; 16) &amp; 0xFF, (name_tag &gt;&gt; 24) &amp; 0xFF,
+        stat_tag &amp; 0xFF, (stat_tag &gt;&gt; 8) &amp; 0xFF, (stat_tag &gt;&gt; 16) &amp; 0xFF, (stat_tag &gt;&gt; 24) &amp; 0xFF,
+    }
+    local limit = #raw - 7
+    for i = 1, limit do
+        if raw[i] == p[1] and raw[i + 1] == p[2] and raw[i + 2] == p[3] and raw[i + 3] == p[4]
+            and raw[i + 4] == p[5] and raw[i + 5] == p[6] and raw[i + 6] == p[7] and raw[i + 7] == p[8] then
+            return true
+        end
+    end
+    return false
+end
+
+local function discover_session()
+    local pid = getOpenedProcessID()
+    for _, info in ipairs(find_souls_strings()) do
+        local base = info.base
+        for _, ref in ipairs(aob_list(info.pattern)) do
+            if low32(ref) == base then
+                local st = ref - 20
+                local stat = validate_stat(st, base, info.tag)
+                if stat then
+                    local stats_addr = tag_addr(base, stat.stats_tag)
+                    if u32(stats_addr + 12) == stat.runtime_tag then
+                        local holder_tag = u32(stats_addr + 20)
+                        local player_tag = u32(stats_addr + 24)
+                        local container_tag = u32(stats_addr + 44)
+                        if holder_tag and player_tag and holder_tag == player_tag and container_tag and
+                            (player_tag &amp; 1) == 1 and (container_tag &amp; 1) == 1 then
+                            local player_addr = tag_addr(base, player_tag)
+                            if u32(player_addr + 12) == stat.runtime_tag and u32(player_addr + 16) == 0 then
+                                if is_live_in_stats_dictionary(st, stats_addr, container_tag, base, info.tag) then
+                                    local session = {
+                                        pid = pid,
+                                        base = base,
+                                        name_obj = info.obj,
+                                        name_tag = info.tag,
+                                        stat = st,
+                                        stats = stats_addr,
+                                        stats_tag = stat.stats_tag,
+                                        runtime_tag = stat.runtime_tag,
+                                        container_tag = container_tag,
+                                        player = player_addr,
+                                        player_tag = player_tag,
+                                        stat_tag = st - base + 1,
+                                        health = nil,
+                                    }
+                                    log(string.format("found player0 Soul Stat=%X Stats=%X Player=%X", st, stats_addr, player_addr))
+                                    return session
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function validate_session(session)
+    if not session or getOpenedProcessID() ~= session.pid then return false end
+    local stat = validate_stat(session.stat, session.base, session.name_tag)
+    if not stat or stat.stats_tag ~= session.stats_tag or stat.runtime_tag ~= session.runtime_tag then return false end
+    local stats = session.stats
+    if u32(stats + 20) ~= session.player_tag or u32(stats + 24) ~= session.player_tag then return false end
+    if u32(stats + 44) ~= session.container_tag then return false end
+    if u32(session.player + 12) ~= session.runtime_tag or u32(session.player + 16) ~= 0 then return false end
+    return true
+end
+
+local function validate_health(h, base, runtime_tag)
+    if not h or h % 4 ~= 0 or low32(h) ~= base then return nil end
+    local raw = rb(h, 0x64)
+    if not raw then return nil end
+    local map = dword(raw, 0x00)
+    local runtime = dword(raw, 0x10)
+    local name_tag = dword(raw, 0x34)
+    local max_raw = dword(raw, 0x40)
+    local current_raw = dword(raw, 0x44)
+    local displayed_raw = dword(raw, 0x48)
+    local ticks_tag = dword(raw, 0x50)
+    local locked = dword(raw, 0x54)
+    local locked_increase = dword(raw, 0x58)
+    local locked_decrease = dword(raw, 0x5C)
+    local allowed_negative = dword(raw, 0x60)
+    if (map &amp; 1) == 0 or runtime ~= runtime_tag then return nil end
+    if (name_tag &amp; 1) == 0 then return nil end
+    local name_obj = tag_addr(base, name_tag)
+    if u32(name_obj + 8) ~= 6 then return nil end
+    local name = rb(name_obj + 12, 6)
+    if not name or name[1] ~= 0x48 or name[2] ~= 0x65 or name[3] ~= 0x61 or name[4] ~= 0x6C or name[5] ~= 0x74 or name[6] ~= 0x68 then return nil end
+    if (max_raw &amp; 1) ~= 0 or max_raw == 0 or (current_raw &amp; 1) ~= 0 or current_raw &gt; max_raw then return nil end
+    if displayed_raw ~= 200 then return nil end
+    if (ticks_tag &amp; 1) == 0 then return nil end
+    local function is_bool_root(v) return v == TRUE_TAG or v == FALSE_TAG end
+    if not is_bool_root(locked) or not is_bool_root(locked_increase) or
+        not is_bool_root(locked_decrease) or not is_bool_root(allowed_negative) then return nil end
+    return {
+        max = max_raw &gt;&gt; 1,
+        current = current_raw &gt;&gt; 1,
+        locked_decrease = locked_decrease,
+    }
+end
+
+-- Player.unit is in the player's out-of-object PropertyArray. The Unit has a
+-- self-reference at +0x20, and Unit.healthComp is in the Unit's PropertyArray.
+local function resolve_health(session)
+    local base = session.base
+    local props_tag = u32(session.player + 4)
+    if not props_tag or (props_tag &amp; 1) == 0 then return nil end
+    local props = tag_addr(base, props_tag)
+    local length_raw = u32(props + 4)
+    local count = length_raw and (length_raw &amp; 0x3FF) or 0
+    if count &lt; 8 or count &gt; 512 then count = 256 end
+    local raw = rb(props + 8, count * 4)
+    if not raw then return nil end
+    local unit_addr = nil
+    local unit_tag = nil
+    for i = 0, count - 1 do
+        local tag = dword(raw, i * 4)
+        if (tag &amp; 1) == 1 then
+            local candidate = tag_addr(base, tag)
+            local obj = rb(candidate, 0x24)
+            if obj and (dword(obj, 0x0C) == session.runtime_tag) and dword(obj, 0x20) == tag then
+                unit_addr = candidate
+                unit_tag = tag
+                break
+            end
+        end
+    end
+    if not unit_addr then return nil end
+    local unit_props_tag = u32(unit_addr + 4)
+    if not unit_props_tag or (unit_props_tag &amp; 1) == 0 then return nil end
+    local unit_props = tag_addr(base, unit_props_tag)
+    local unit_length_raw = u32(unit_props + 4)
+    local unit_count = unit_length_raw and (unit_length_raw &amp; 0x3FF) or 0
+    if unit_count &lt; 8 or unit_count &gt; 2048 then unit_count = 512 end
+    local unit_raw = rb(unit_props + 8, unit_count * 4)
+    if not unit_raw then return nil end
+    for i = 0, unit_count - 1 do
+        local tag = dword(unit_raw, i * 4)
+        if (tag &amp; 1) == 1 then
+            local h = tag_addr(base, tag)
+            local fields = validate_health(h, base, session.runtime_tag)
+            if fields then
+                log(string.format("found player Unit=%X HealthComp=%X HP=%d/%d", unit_addr, h, fields.current, fields.max))
+                return {
+                    addr = h,
+                    unit = unit_addr,
+                    current = fields.current,
+                    max = fields.max,
+                    original_lock = fields.locked_decrease,
+                }
+            end
+        end
+    end
+    return nil
+end
+
+local function find_process_pids()
+    local hwnd = findWindow(nil, "Noobs Are Coming")
+    local main_pid = 0
+    if hwnd and hwnd ~= 0 then
+        local ok, value = pcall(getWindowProcessID, hwnd)
+        if ok then main_pid = value or 0 end
+    end
+    local pids = {}
+    local has_current = false
+    local current = getOpenedProcessID()
+    for pid, info in pairs(getProcesslist()) do
+        local name = type(info) == "table" and info.Name or tostring(info)
+        if name == "Noobs Are Coming.exe" then
+            local n = tonumber(pid)
+            if n then
+                pids[#pids + 1] = n
+                if n == current then has_current = true end
+            end
+        end
+    end
+    table.sort(pids, function(a, b)
+        if (a == current) ~= (b == current) then return a == current end
+        return a &lt; b
+    end)
+    return pids, main_pid
+end
+
+local function attach_renderer()
+    local pids, main_pid = find_process_pids()
+    local ordered = {}
+    for _, pid in ipairs(pids) do
+        if pid ~= main_pid then ordered[#ordered + 1] = pid end
+    end
+    for _, pid in ipairs(pids) do
+        if pid == main_pid then ordered[#ordered + 1] = pid end
+    end
+    for _, pid in ipairs(ordered) do
+        pcall(openProcess, pid)
+        if getOpenedProcessID() == pid then
+            local looks_like_renderer = #find_souls_strings() &gt; 0 or #aob_list(RENDERER_MARKER_PATTERN) &gt; 0
+            if looks_like_renderer then
+                S.pid = pid
+                log("attached renderer pid=" .. tostring(pid))
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function opened_pid_is_game()
+    local opened = getOpenedProcessID()
+    if opened == 0 then return false end
+    for pid, info in pairs(getProcesslist()) do
+        if tonumber(pid) == opened then
+            local name = type(info) == "table" and info.Name or tostring(info)
+            return name == "Noobs Are Coming.exe"
+        end
+    end
+    return false
+end
+
+local function ensure_session()
+    local opened = getOpenedProcessID()
+    if not opened_pid_is_game() or S.pid == nil or opened ~= S.pid then
+        S.session = nil
+        S.pid = nil
+        if not attach_renderer() then return nil end
+    end
+    if S.session and validate_session(S.session) then return S.session end
+    local session = discover_session()
+    S.session = session
+    return session
+end
+
+local function apply_health(session)
+    local health = session.health
+    if not health then return end
+    if health.original_lock == nil then
+        local current = u32(health.addr + HEALTH_LOCK_DECREASE_OFFSET)
+        if current ~= nil then health.original_lock = current end
+    end
+    local value = u32(health.addr + HEALTH_LOCK_DECREASE_OFFSET)
+    if value ~= TRUE_TAG then
+        local ok = writeInteger(health.addr + HEALTH_LOCK_DECREASE_OFFSET, TRUE_TAG)
+        if ok then log(string.format("health lock enabled at %X", health.addr)) end
+    end
+end
+
+local function set_money_mods_zero(session, stat)
+    local mods_tag = u32(session.stat + 0x3C)
+    if not mods_tag then return end
+    if (mods_tag &amp; 1) == 1 then
+        local box = tag_addr(session.base, mods_tag)
+        writeDouble(box + 4, 0.0)
+    elseif mods_tag ~= 0 then
+        writeInteger(session.stat + 0x3C, 0)
+    end
+end
+
+local function apply_money(session)
+    local target_raw = (MONEY_TARGET * 2) &amp; 0xFFFFFFFF
+    if u32(session.stat + 0x28) ~= target_raw then
+        writeInteger(session.stat + 0x28, target_raw)
+        log(string.format("currency Start set at %X", session.stat))
+    end
+    local value_tag = u32(session.stat + 0x18)
+    if not value_tag or (value_tag &amp; 1) == 0 then return end
+    local value_box = tag_addr(session.base, value_tag)
+    local ok, value = pcall(readDouble, value_box + 4)
+    if not ok or type(value) ~= "number" or value ~= value then
+        value = 0
+    end
+    if value &lt; MONEY_REFILL_BELOW then
+        set_money_mods_zero(session, session.stat)
+        writeDouble(value_box + 4, MONEY_TARGET)
+        local actual_tag = u32(session.stat + 0x20)
+        if actual_tag and (actual_tag &amp; 1) == 1 then
+            writeDouble(tag_addr(session.base, actual_tag) + 4, MONEY_TARGET)
+        end
+        writeInteger(session.stat + 0x40, 0)
+        writeInteger(session.stat + 0x44, 0)
+        log(string.format("currency filled to %d at %X", MONEY_TARGET, session.stat))
+    end
+end
+
+local function tick()
+    if not S.healthEnabled and not S.moneyEnabled then return end
+    local now = now_ms()
+    local session = S.session
+    if session and not validate_session(session) then S.session = nil; session = nil end
+    if not session then
+        if now - S.lastDiscoverTry &lt; RETRY_MS then return end
+        S.lastDiscoverTry = now
+        session = ensure_session()
+        if not session then return end
+    end
+    if S.healthEnabled then
+        if session.health and not validate_health(session.health.addr, session.base, session.runtime_tag) then
+            session.health = nil
+        end
+        if not session.health then session.health = resolve_health(session) end
+        if session.health then apply_health(session) end
+    end
+    if S.moneyEnabled then apply_money(session) end
+end
+
+function S.EnableHealth()
+    S.healthEnabled = true
+    log("health ON")
+    local session = ensure_session()
+    if session then
+        if not session.health then session.health = resolve_health(session) end
+        if session.health then
+            if session.health.original_lock then S.healthNaturalLock = session.health.original_lock end
+            apply_health(session)
+        else
+            log("health ON: waiting for an active run")
+        end
+    else
+        log("health ON: waiting for the game renderer")
+    end
+end
+
+function S.DisableHealth()
+    S.healthEnabled = false
+    local session = S.session
+    if not session or not validate_session(session) then session = ensure_session() end
+    if session then
+        if not session.health or not validate_health(session.health.addr, session.base, session.runtime_tag) then
+            session.health = resolve_health(session)
+        end
+        if session.health then
+            writeInteger(session.health.addr + HEALTH_LOCK_DECREASE_OFFSET, S.healthNaturalLock)
+            log(string.format("health OFF, lock restored at %X", session.health.addr))
+        end
+    end
+    log("health OFF")
+end
+
+function S.EnableMoney()
+    S.moneyEnabled = true
+    log("currency ON")
+    local session = ensure_session()
+    if session then apply_money(session) else log("currency ON: waiting for the game renderer") end
+    S.lastDiscoverTry = now_ms()
+end
+
+function S.DisableMoney()
+    S.moneyEnabled = false
+    log("currency OFF (current balance is kept)")
+end
+
+function NOOBS_EnableHealth()
+    if S and S.EnableHealth then S.EnableHealth() end
+end
+
+function NOOBS_DisableHealth()
+    if S and S.DisableHealth then S.DisableHealth() end
+end
+
+function NOOBS_EnableMoney()
+    if S and S.EnableMoney then S.EnableMoney() end
+end
+
+function NOOBS_DisableMoney()
+    if S and S.DisableMoney then S.DisableMoney() end
+end
+
+S.timer = createTimer()
+S.timer.Interval = TICK_MS
+S.timer.OnTimer = function()
+    local ok, err = pcall(tick)
+    if not ok then log("tick error: " .. tostring(err)) end
+end
+S.timer.Enabled = true
+
+local startup_ok, startup_err = pcall(function()
+    ensure_session()
+    S.lastDiscoverTry = now_ms()
+end)
+if not startup_ok then log("startup error: " .. tostring(startup_err)) end
+</LuaScript>
+</CheatTable>
