@@ -6,7 +6,7 @@
 
 ## 下载
 
-- **[下载 CT 表](./NoobsAreComing_CT_v1.3.2.CT)**
+- **[下载 CT 表](https://github.com/AntAlli0721/Noobs-are-coming-CT/releases/download/v1.3.2/NoobsAreComing_CT_v1.3.2.CT)**
 - [查看详细使用说明](./NoobsAreComing_CT_使用说明.md)
 
 `NoobsAreComing_CT_v1.3.2.CT` 的 SHA-256：
